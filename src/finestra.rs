@@ -98,6 +98,8 @@ pub struct App {
     libera: Libera,
     riordina: Riordina,
     errore: Option<(String, Instant)>,
+    /// Tentativi rimasti per portare la finestra in primo piano.
+    davanti: u8,
 }
 
 pub fn peso(b: u64) -> String {
@@ -177,7 +179,7 @@ fn caratteri(ctx: &Context) {
 }
 
 impl App {
-    pub fn nuova(cc: &eframe::CreationContext<'_>, avvia: bool) -> Self {
+    pub fn nuova(cc: &eframe::CreationContext<'_>, avvia: bool, davanti: bool) -> Self {
         let ctx = cc.egui_ctx.clone();
         caratteri(&ctx);
         ctx.all_styles_mut(|s| {
@@ -210,12 +212,27 @@ impl App {
             rx, tx, tx_ric, ultima, turno: 0, turno_gruppi: 0, imp, unita, admin: sistema::amministratore(), avvio_admin: sistema::avvio_admin_configurato(), copia_ok: sistema::copia_admin_aggiornata(), vista: Vista::Dischi, lavoro: None,
             ix: None, note: vec![], t_indice: Duration::ZERO, testo: String::new(), filtro: 0, ord,
             risultati: vec![], t_ricerca: Duration::ZERO, attesa: false, scelta: None, scroll: 0.0, quote: [0.36, 0.40], fuoco: false,
-            gruppi: None, aperti: HashSet::from([Gruppo::Tuoi, Gruppo::Giochi]), scroll_g: 0.0, scelta_g: None, nuovo_gruppo: None, libera: Libera::nuova(), riordina: Riordina::nuova(), errore: None,
+            gruppi: None, aperti: HashSet::from([Gruppo::Tuoi, Gruppo::Giochi]), scroll_g: 0.0, scelta_g: None, nuovo_gruppo: None, libera: Libera::nuova(), riordina: Riordina::nuova(), errore: None, davanti: if davanti { 10 } else { 0 },
         };
         if avvia {
             a.avvia(&cc.egui_ctx);
         }
         a
+    }
+
+    /// Windows apre dietro le altre le finestre dei programmi avviati da un'operazione
+    /// pianificata, cioè la nostra: all'avvio si chiede di passare davanti, poi mai più.
+    fn porta_davanti(&mut self, ctx: &egui::Context) {
+        if self.davanti == 0 {
+            return;
+        }
+        if ctx.input(|i| i.viewport().focused == Some(true)) {
+            self.davanti = 0;
+            return;
+        }
+        self.davanti -= 1;
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        ctx.request_repaint_after(Duration::from_millis(100));
     }
 
     fn salva(&mut self) {
@@ -936,6 +953,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.porta_davanti(&ctx);
         self.ricevi(&ctx);
         self.libera.ricevi();
         self.riordina.ricevi();

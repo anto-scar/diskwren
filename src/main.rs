@@ -27,12 +27,13 @@ fn main() {
     }
     segna_avvio();
     let avvia = std::env::args().any(|a| a == "--avvia");
+    let da_operazione = std::env::args().any(|a| a == diskwren::sistema::DA_OPERAZIONE);
     let mut vp = eframe::egui::ViewportBuilder::default().with_title("DiskWren").with_inner_size([1180.0, 720.0]).with_min_inner_size([720.0, 420.0]);
     if let Ok(i) = eframe::icon_data::from_png_bytes(include_bytes!("../risorse/icona.png")) {
         vp = vp.with_icon(i);
     }
     let opz = eframe::NativeOptions { viewport: vp, centered: true, ..Default::default() };
-    let r = eframe::run_native("DiskWren", opz, Box::new(move |cc| Ok(Box::new(finestra::App::nuova(cc, avvia)))));
+    let r = eframe::run_native("DiskWren", opz, Box::new(move |cc| Ok(Box::new(finestra::App::nuova(cc, avvia, da_operazione)))));
     if let Err(e) = r {
         // senza console l'errore passerebbe inosservato
         diskwren::sistema::messaggio(&format!("Could not open the window: {e}"), true);
