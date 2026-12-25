@@ -1,0 +1,38 @@
+[package]
+name = "diskwren"
+version = "0.6.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/anto-scar/diskwren"
+description = "Instant file search, group sizes, space recovery and tidy-up"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
+memchr = "2"
+rayon = "1"
+serde_json = "1"
+# solo la lettura dell'elenco dei .7z: niente compressione né password
+sevenz-rust2 = { version = "0.30.0", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Time", "Win32_System_Com",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[features]
+# Cestino finto, solo per le prove fuori da Windows vero
+prova = []
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "x11"] }

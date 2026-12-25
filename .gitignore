@@ -1,0 +1,8 @@
+/target
+/*.exe
+/report.txt
+/prova.txt
+# private notes
+/CLAUDE.md
+/criteri-riordino-ed-eliminazione.md
+/.claude

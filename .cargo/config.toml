@@ -1,0 +1,8 @@
+# `cargo prova`: tutti i test, compresi quelli che spostano file (finti) su Windows.
+# Usa un Cestino e un disco C: finti, dentro la cartella temporanea.
+[alias]
+prova = "test --features prova"
+
+# Le librerie di Visual C++ stanno dentro l'exe: così parte anche sui PC che non le hanno.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
