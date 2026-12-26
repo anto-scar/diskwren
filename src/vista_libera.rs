@@ -465,10 +465,10 @@ impl Libera {
             if x >= inizio && x <= inizio + 24.0 {
                 let tutti = di.iter().all(|&k| self.sel[k]);
                 di.iter().for_each(|&k| self.sel[k] = !tutti);
-            } else if let Some(c) = chiave {
-                if !self.aperti.remove(&c) {
-                    self.aperti.insert(c);
-                }
+            } else if let Some(c) = chiave
+                && !self.aperti.remove(&c)
+            {
+                self.aperti.insert(c);
             }
         }
         if let (true, Some(R::P(k)), true) = (e.risposta.double_clicked(), e.sotto.and_then(|k| righe.get(k)), x > 80.0) {
@@ -483,11 +483,11 @@ impl Libera {
                     let _ = sistema::mostra(&p.percorso);
                     ui.close();
                 }
-                if let Some(t) = &p.tieni {
-                    if ui.button("Show the copy that stays").clicked() {
-                        let _ = sistema::mostra(t);
-                        ui.close();
-                    }
+                if let Some(t) = &p.tieni
+                    && ui.button("Show the copy that stays").clicked()
+                {
+                    let _ = sistema::mostra(t);
+                    ui.close();
                 }
                 if ui.button("Copy path").clicked() {
                     ui.ctx().copy_text(p.percorso.clone());

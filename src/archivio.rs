@@ -281,7 +281,7 @@ pub fn estratto(v: &[VoceArchivio], cartella: &str, c_e: impl Fn(&str, &VoceArch
 /// Controllo definitivo, subito prima di eliminare l'archivio: rilegge ogni file estratto e ne
 /// confronta dimensione e CRC32 con quelli scritti nell'archivio.
 pub fn stesso_contenuto(archivio: &str, cartella: &str) -> bool {
-    elenco(archivio).is_some_and(|v| estratto(&v, cartella, |p, x| uguale(p, x)))
+    elenco(archivio).is_some_and(|v| estratto(&v, cartella, uguale))
 }
 fn uguale(p: &str, x: &VoceArchivio) -> bool {
     let p = reale(p);

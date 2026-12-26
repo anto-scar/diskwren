@@ -241,11 +241,14 @@ pub fn reale(p: &str) -> PathBuf {
 mod w {
     use super::*;
     use crate::gruppi::{Installato, Luoghi, vdf};
+    use crate::mft::{DalSistema, Fonte, LeggiA, SOLO_RECORD, ripara};
+    use crate::vivo::{self, Evento, Volume};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::process::CommandExt;
     use std::path::Path;
     use windows_sys::Win32::Storage::FileSystem::*;
+    use windows_sys::Win32::System::Ioctl::{FSCTL_GET_NTFS_FILE_RECORD, FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0};
     use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
     use winreg::RegKey;
     use winreg::enums::*;
@@ -286,7 +289,7 @@ mod w {
     pub fn messaggio(t: &str, errore: bool) {
         use windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW;
         let (t, c) = (largo(t), largo("DiskWren"));
-        unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), if errore { 0x10 } else { 0x40 }) };
+        unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), 0x1_0000 | if errore { 0x10 } else { 0x40 }) }; // 0x10000 = in primo piano
     }
 
     pub fn amministratore() -> bool {
@@ -313,6 +316,207 @@ mod w {
         }
         ix.aggiungi_cartelle(&u.nome, Path::new(&format!("{}\\", u.nome)), &|n| av(n, 0));
         nota
+    }
+
+    /// Un volume NTFS aperto in sola lettura per seguirne i cambiamenti (vedi `vivo`).
+    pub struct VolumeVivo {
+        f: std::fs::File,
+        /// La cartella principale: serve ad aprire un file dal suo numero.
+        radice: std::fs::File,
+        nome: String,
+        giornale: u64,
+        posizione: i64,
+        cluster: u64,
+        volume: u64,
+        record: usize,
+    }
+    /// Chiede qualcosa al volume; `out` è fatto di u64 perché Windows lo vuole allineato.
+    fn chiedi<T>(f: &std::fs::File, codice: u32, dati: Option<&T>, out: &mut [u64]) -> std::io::Result<usize> {
+        use std::os::windows::io::AsRawHandle;
+        let (p, n) = dati.map_or((std::ptr::null(), 0), |d| (std::ptr::from_ref(d).cast(), size_of::<T>() as u32));
+        let mut scritti = 0;
+        let ok = unsafe {
+            windows_sys::Win32::System::IO::DeviceIoControl(f.as_raw_handle(), codice, p, n, out.as_mut_ptr().cast(), size_of_val(out) as u32, &mut scritti, std::ptr::null_mut())
+        };
+        if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(scritti as usize) }
+    }
+    /// Una cartella aperta solo per farvi riferimento.
+    pub fn apri_cartella(p: &str) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p)
+    }
+    /// Numero NTFS di un file aperto: record e sequenza.
+    pub fn numero(f: &std::fs::File) -> std::io::Result<u64> {
+        use std::os::windows::io::AsRawHandle;
+        let mut i = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut i) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64)
+    }
+    /// Nomi e pesi di un file dal suo numero. Si aprono solo gli attributi, non il contenuto:
+    /// non cambia nessuna data, non scarica nulla dal cloud e non blocca chi lo sta usando.
+    pub fn dal_numero(radice: &std::fs::File, rif: u64, cluster: u64) -> std::io::Result<DalSistema> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        use windows_sys::Wdk::Storage::FileSystem::{FileHardLinkInformation, NtQueryInformationFile};
+        let id = FILE_ID_DESCRIPTOR { dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32, Type: FileIdType, Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: rif as i64 } };
+        let h = unsafe { OpenFileById(radice.as_raw_handle(), &id, FILE_READ_ATTRIBUTES, 7, std::ptr::null(), FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) };
+        if h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let f = unsafe { std::fs::File::from_raw_handle(h) };
+        // Le risposte sono elenchi di righe, ognuna con la distanza dalla prossima. Il posto si
+        // allarga finché ci stanno tutte (un file ha al massimo 1024 nomi).
+        let intere = |chiedi: &dyn Fn(&mut [u64]) -> Option<std::io::Result<()>>| {
+            let mut b = vec![0u64; 1024];
+            loop {
+                match chiedi(&mut b) {
+                    Some(r) => return r.map(|_| byte(&b, b.len() * 8)),
+                    None if b.len() < 1 << 20 => b = vec![0; b.len() * 4],
+                    None => return Err(std::io::ErrorKind::InvalidData.into()),
+                }
+            }
+        };
+        let righe = |b: &[u8], mut o: usize| {
+            let mut v = vec![];
+            while let Some(r) = b.get(o..) {
+                v.push(r.to_vec());
+                match r.get(..4).and_then(|x| x.try_into().ok()).map(u32::from_le_bytes) {
+                    Some(n) if n > 0 => o += n as usize,
+                    _ => break,
+                }
+            }
+            v
+        };
+        let u32a = |b: &[u8], o: usize| b.get(o..o + 4).and_then(|x| x.try_into().ok()).map(u32::from_le_bytes);
+        let u64a = |b: &[u8], o: usize| b.get(o..o + 8).and_then(|x| x.try_into().ok()).map(u64::from_le_bytes);
+        let testo = |b: &[u8], o: usize, n: usize| b.get(o..o + n).map(|x| String::from_utf16_lossy(&x.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>()));
+
+        // FILE_LINKS_INFORMATION: quanti a 4, righe da 8 (cartella a 8, caratteri a 16, nome a 20)
+        let b = intere(&|b| {
+            let mut io = Default::default();
+            match unsafe { NtQueryInformationFile(f.as_raw_handle(), &mut io, b.as_mut_ptr().cast(), size_of_val(b) as u32, FileHardLinkInformation) } as u32 {
+                0 => Some(Ok(())),
+                0x8000_0005 | 0xC000_0004 | 0xC000_0023 => None,
+                s => Some(Err(std::io::Error::other(format!("NTSTATUS {s:#x}")))),
+            }
+        })?;
+        let quanti = u32a(&b, 4).unwrap_or(0) as usize;
+        let nomi: Vec<_> = righe(&b, 8).iter().take(quanti).filter_map(|r| Some((u64a(r, 8)?, testo(r, 20, u32a(r, 16)? as usize * 2)?))).collect();
+        if nomi.len() != quanti {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+
+        // FILE_STREAM_INFO: byte del nome a 4, dimensione a 8, spazio a 16, nome a 24
+        let b = intere(&|b| {
+            if unsafe { GetFileInformationByHandleEx(f.as_raw_handle(), FileStreamInfo, b.as_mut_ptr().cast(), size_of_val(b) as u32) } != 0 {
+                return Some(Ok(()));
+            }
+            let e = std::io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(38) => Some(Ok(())), // nessun flusso: è una cartella
+                Some(122 | 234) => None,
+                _ => Some(Err(e)),
+            }
+        })?;
+        let (mut size, mut alloc) = (0, 0);
+        for r in righe(&b, 0) {
+            let (Some(n), Some(s), Some(a)) = (u32a(&r, 4), u64a(&r, 8), u64a(&r, 16)) else { continue };
+            if testo(&r, 24, n as usize).as_deref() == Some("::$DATA") {
+                size = s;
+            }
+            // un contenuto piccolo sta dentro la MFT e non occupa cluster
+            if a % cluster == 0 {
+                alloc += a;
+            }
+        }
+        Ok((nomi, size, alloc))
+    }
+    fn byte(b: &[u64], n: usize) -> Vec<u8> {
+        b.iter().flat_map(|x| x.to_ne_bytes()).take(n).collect()
+    }
+    impl VolumeVivo {
+        /// Va aperto prima di leggere il disco: segna da dove cominciano i cambiamenti.
+        /// None = non è NTFS, mancano i permessi o Windows non tiene il journal.
+        pub fn apri(u: &Unita) -> Option<Self> {
+            if !u.fs.eq_ignore_ascii_case("NTFS") || !amministratore() {
+                return None;
+            }
+            let f = std::fs::OpenOptions::new().read(true).share_mode(7).open(format!(r"\\.\{}", u.nome)).ok()?;
+            let mut b = [0u64; 32];
+            // NTFS_VOLUME_DATA_BUFFER: settori a 8, byte per settore a 40, per cluster a 44, per record a 48
+            let n = chiedi::<()>(&f, FSCTL_GET_NTFS_VOLUME_DATA, None, &mut b).ok()?;
+            let v = byte(&b, n);
+            let u32a = |o: usize| v.get(o..o + 4).and_then(|x| x.try_into().ok()).map(u32::from_le_bytes);
+            let (settore, cluster, record) = (u32a(40)? as u64, u32a(44)? as u64, u32a(48)? as usize);
+            let volume = b[1].checked_mul(settore)?;
+            // USN_JOURNAL_DATA: numero del journal a 0, prossima posizione a 16
+            chiedi::<()>(&f, FSCTL_QUERY_USN_JOURNAL, None, &mut b).ok().filter(|n| *n >= 24)?;
+            let mut v = VolumeVivo { f, radice: apri_cartella(&format!("{}\\", u.nome)).ok()?, nome: u.nome.clone(), giornale: b[0], posizione: b[2] as i64, cluster, volume, record };
+            // Si riparte da un po' prima: ciò che è appena cambiato può non essere ancora scritto nella
+            // MFT che stiamo per leggere. Le righe del journal non scavalcano mai i 4096 byte.
+            let prima = v.posizione.saturating_sub(1 << 20).max(b[1] as i64 + 4095) & !4095;
+            if prima < v.posizione && v.leggi_giornale(prima, &mut vec![0; 8192]).is_ok() {
+                v.posizione = prima;
+            }
+            Some(v)
+        }
+    }
+    impl VolumeVivo {
+        fn leggi_giornale(&self, da: i64, b: &mut [u64]) -> std::io::Result<usize> {
+            let q = READ_USN_JOURNAL_DATA_V0 { StartUsn: da, ReasonMask: vivo::UTILI, ReturnOnlyOnClose: 0, Timeout: 0, BytesToWaitFor: 0, UsnJournalID: self.giornale };
+            chiedi(&self.f, FSCTL_READ_USN_JOURNAL, Some(&q), b)
+        }
+    }
+    impl LeggiA for VolumeVivo {
+        fn leggi_a(&self, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            self.f.leggi_a(off, buf)
+        }
+    }
+    impl Fonte for VolumeVivo {
+        fn misure(&self) -> (u64, u64) {
+            (self.cluster, self.volume)
+        }
+        fn dal_sistema(&self, rif: u64) -> Option<DalSistema> {
+            dal_numero(&self.radice, rif, self.cluster).ok()
+        }
+        fn record(&self, n: u64) -> std::io::Result<Option<Vec<u8>>> {
+            // risposta: riferimento (8 byte), lunghezza (4), record
+            let mut b = vec![0u64; (12 + self.record).div_ceil(8)];
+            let k = match chiedi(&self.f, FSCTL_GET_NTFS_FILE_RECORD, Some(&n), &mut b) {
+                Ok(k) => k,
+                // oltre la fine della MFT
+                Err(e) if matches!(e.raw_os_error(), Some(38 | 87)) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            // se il record è libero Windows dà quello in uso subito prima
+            if b[0] & SOLO_RECORD != n || k < 12 + self.record {
+                return Ok(None);
+            }
+            let mut r = byte(&b, 12 + self.record).split_off(12);
+            ripara(&mut r);
+            Ok(Some(r))
+        }
+    }
+    impl Volume for VolumeVivo {
+        fn nuovi(&mut self) -> std::io::Result<Vec<Evento>> {
+            let mut out = vec![];
+            let mut b = vec![0u64; 8192];
+            loop {
+                let n = self.leggi_giornale(self.posizione, &mut b)?;
+                let (poi, e) = vivo::eventi(&byte(&b, n));
+                let fine = e.is_empty() && poi <= self.posizione;
+                self.posizione = self.posizione.max(poi);
+                out.extend(e);
+                if fine || n <= 8 {
+                    return Ok(out);
+                }
+            }
+        }
+        fn spazio(&self) -> Option<(u64, u64)> {
+            let (mut tot, mut lib) = (0u64, 0u64);
+            let r = largo(format!("{}\\", self.nome));
+            (unsafe { GetDiskFreeSpaceExW(r.as_ptr(), std::ptr::null_mut(), &mut tot, &mut lib) } != 0).then(|| (tot - lib.min(tot), tot))
+        }
     }
 
     /// Sposta un file o una cartella sullo stesso disco. Se a destinazione c'è già qualcosa
@@ -663,6 +867,34 @@ mod l {
     pub fn aggiungi_disco(ix: &mut Indice, u: &Unita, av: &(dyn Fn(u64, u64) + Sync)) -> Option<String> {
         ix.aggiungi_cartelle(&u.nome, std::path::Path::new(&u.nome), &|n| av(n, 0));
         None
+    }
+    /// Il journal esiste solo su Windows.
+    pub enum VolumeVivo {}
+    impl VolumeVivo {
+        pub fn apri(_: &Unita) -> Option<Self> {
+            None
+        }
+    }
+    impl crate::mft::LeggiA for VolumeVivo {
+        fn leggi_a(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+            match *self {}
+        }
+    }
+    impl crate::mft::Fonte for VolumeVivo {
+        fn misure(&self) -> (u64, u64) {
+            match *self {}
+        }
+        fn record(&self, _: u64) -> std::io::Result<Option<Vec<u8>>> {
+            match *self {}
+        }
+    }
+    impl crate::vivo::Volume for VolumeVivo {
+        fn nuovi(&mut self) -> std::io::Result<Vec<crate::vivo::Evento>> {
+            match *self {}
+        }
+        fn spazio(&self) -> Option<(u64, u64)> {
+            match *self {}
+        }
     }
     pub fn data_locale(ft: u64) -> String {
         format!("{}", ft / 864_000_000_000)

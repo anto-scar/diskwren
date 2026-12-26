@@ -40,6 +40,14 @@ The program is not signed, so Windows SmartScreen may warn you the first time: c
 | `file:`, `folder:` | only files or only folders (`cartella:` still works) |
 | `downloads\photo` | also searches in the path |
 
+## Automatic refresh
+
+As administrator, on NTFS drives, new, renamed, moved and deleted files appear within a few seconds. The bottom bar says "updates by itself".
+
+- The list stays where you are and the selected file stays selected.
+- Proposals already open in "Free up space" and "Tidy up" don't change. As always, every file is checked again before it is moved.
+- It reads the change journal that Windows already keeps. DiskWren never creates or changes it.
+
 ## Sorting
 
 - **Search:** "Sort by" name, path, type, size, size on disk, date modified or created. "Then by" decides ties. "Folders first" keeps them on top.
@@ -93,7 +101,8 @@ The program is not signed, so Windows SmartScreen may warn you the first time: c
 
 ## Limits
 
-- The list doesn't refresh by itself: press F5.
+- The list updates by itself only on NTFS drives, when DiskWren runs as administrator. Otherwise press F5.
+- A file that keeps growing while a program holds it open, such as a log, may show its old size until it is closed. The modified date of a folder can lag behind too.
 - Topics in "Tidy up" are recognised mostly from Italian words.
 - It has been used on one PC so far. Check the lists before confirming, and keep a backup of anything important.
 
@@ -107,10 +116,13 @@ Comments and internal names are in Italian. Building needs [Rust](https://rustup
 
 Run the tests with `cargo prova`. Plain `cargo test` on Windows skips the ones that move files. They use a fake drive and a fake Recycle Bin in the temporary folder, never your files. Don't distribute a build made with `--features prova`.
 
+`diskwren.exe --live-test` checks the automatic refresh on your PC: it works on files of its own, compares the index with a full read and writes `live-test.txt` next to the program.
+
 | File | Contents |
 |---|---|
 | `src/mft.rs` | direct reading of the NTFS file table (MFT) |
-| `src/indice.rs` | in-memory index, normal scan, folder totals |
+| `src/indice.rs` | in-memory index, normal scan, folder totals, updates |
+| `src/vivo.rs` | follows the Windows change journal and keeps the index up to date |
 | `src/ricerca.rs` | search syntax and engine |
 | `src/gruppi.rs` | recognising groups and their sizes |
 | `src/sistema.rs` | everything Windows: drives, registry, File Explorer, administrator start |

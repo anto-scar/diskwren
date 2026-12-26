@@ -22,6 +22,10 @@ fn main() {
         rapporto(chiesto);
         return;
     }
+    if std::env::args().any(|a| a == "--live-test") {
+        prova_vivo();
+        return;
+    }
     if passa_ad_admin() {
         return;
     }
@@ -51,6 +55,31 @@ fn prova() {
     };
     if let Ok(p) = std::env::current_exe() {
         let _ = std::fs::write(p.with_file_name("prova.txt"), s);
+    }
+}
+
+/// `--live-test`: prova dell'indice in tempo reale su file inventati, esito in `live-test.txt`.
+fn prova_vivo() {
+    use diskwren::sistema;
+    if !sistema::amministratore() {
+        if !sistema::riavvia_amministratore("--live-test") {
+            sistema::messaggio("Administrator permission is needed for this test. Nothing was done.", true);
+        }
+        return;
+    }
+    sistema::messaggio("The live test starts when you press OK. It takes one or two minutes and shows no window: wait for the second message.", false);
+    let mut s = String::new();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| diskwren::prova_vivo::esegui(&mut s)));
+    let bene = matches!(r, Ok(Ok(())));
+    s += &match r {
+        Ok(Ok(())) => "\nTUTTO BENE\n".to_string(),
+        Ok(Err(e)) => format!("\nNON VA: {e}\n"),
+        Err(_) => "\nERRORE INTERNO\n".into(),
+    };
+    let f = std::env::current_exe().map(|p| p.with_file_name("live-test.txt")).unwrap_or_default();
+    match std::fs::write(&f, s) {
+        Ok(()) => sistema::messaggio(&format!("Live test {}. Details:\n{}", if bene { "passed" } else { "FAILED" }, f.display()), !bene),
+        Err(e) => sistema::messaggio(&format!("Could not write the result: {e}"), true),
     }
 }
 

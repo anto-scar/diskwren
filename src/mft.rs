@@ -38,6 +38,9 @@ fn u32a(b: &[u8], o: usize) -> Option<u32> {
 fn u64a(b: &[u8], o: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
 }
+/// Un riferimento a un file: 48 bit di numero del record e 16 di sequenza.
+pub const SOLO_RECORD: u64 = 0xFFFF_FFFF_FFFF;
+
 fn male(s: &str) -> Error {
     Error::new(ErrorKind::InvalidData, s.to_string())
 }
@@ -72,6 +75,8 @@ pub struct Mft {
 
 struct Geo {
     cluster: u64,
+    /// Byte del volume: nessun data run può uscirne.
+    volume: u64,
     rec: usize,
     mft_lcn: u64,
 }
@@ -88,10 +93,14 @@ fn geometria(d: &dyn LeggiA) -> io::Result<Geo> {
     let cluster = bps * spc;
     let c = b[0x40] as i8;
     let rec = if c < 0 { 1u64 << (-(c as i32)).min(31) } else { c as u64 * cluster };
-    if !(256..=4096).contains(&bps) || cluster == 0 || !(512..=65536).contains(&rec) || rec % 512 != 0 {
+    let volume = u64a(&b, 0x28).unwrap().saturating_mul(bps);
+    let mft_lcn = u64a(&b, 0x30).unwrap();
+    // 2 MB è il cluster più grande che NTFS ammette
+    let strano = !(256..=4096).contains(&bps) || !(1..=2 << 20).contains(&cluster) || !(512..=65536).contains(&rec) || !rec.is_power_of_two();
+    if strano || mft_lcn.checked_mul(cluster).is_none_or(|p| p >= volume) {
         return Err(male("invalid NTFS boot sector"));
     }
-    Ok(Geo { cluster, rec: rec as usize, mft_lcn: u64a(&b, 0x30).unwrap() })
+    Ok(Geo { cluster, volume, rec: rec as usize, mft_lcn })
 }
 
 /// Ripristina gli ultimi due byte di ogni settore. false = record danneggiato o in scrittura.
@@ -224,12 +233,48 @@ fn tratti(g: &Geo, r: Vec<(Option<u64>, u64)>) -> io::Result<Tratti> {
     r.into_iter()
         .map(|(l, n)| {
             let l = l.ok_or_else(|| male("MFT with sparse runs"))?;
-            Ok((
-                l.checked_mul(g.cluster).ok_or_else(|| male("invalid MFT run"))?,
-                n.checked_mul(g.cluster).ok_or_else(|| male("invalid MFT run"))?,
-            ))
+            let (p, n) = (l.saturating_mul(g.cluster), n.saturating_mul(g.cluster));
+            if p.saturating_add(n) > g.volume {
+                return Err(male("invalid MFT run"));
+            }
+            Ok((p, n))
         })
         .collect()
+}
+
+/// Riga dell'elenco degli attributi: dice in quale record si trova ciascuno.
+struct Altrove {
+    tipo: u32,
+    senza_nome: bool,
+    vcn: u64,
+    rec: u64,
+    /// Numero dell'attributo nel suo record.
+    id: u16,
+}
+/// L'elenco, e se era leggibile fino in fondo.
+fn elenco_attributi(d: &dyn LeggiA, g: &Geo, al: &Attr) -> io::Result<(Vec<Altrove>, bool)> {
+    let lista: Vec<u8> = if al.non_residente() {
+        let n = u64a(al.b, 0x30).unwrap_or(0).min(1 << 20) as usize;
+        let lt = tratti(g, runs(al))?;
+        let mut b = vec![0u8; n.next_multiple_of(g.cluster as usize)];
+        leggi_logico(d, &lt, 0, &mut b)?;
+        b.truncate(n);
+        b
+    } else {
+        al.valore().unwrap_or(&[]).to_vec()
+    };
+    let mut out = vec![];
+    let mut o = 0;
+    while let (Some(tipo), Some(len)) = (u32a(&lista, o), u16a(&lista, o + 4)) {
+        if len < 0x1A {
+            break;
+        }
+        if let (Some(nome), Some(vcn), Some(rif)) = (lista.get(o + 6), u64a(&lista, o + 8), u64a(&lista, o + 0x10)) {
+            out.push(Altrove { tipo, senza_nome: *nome == 0, vcn, rec: rif & SOLO_RECORD, id: u16a(&lista, o + 0x18).unwrap_or(0) });
+        }
+        o += len as usize;
+    }
+    Ok((out, o == lista.len()))
 }
 
 /// Trova dove si trova la MFT sul disco, anche se è frammentata su più record.
@@ -242,31 +287,8 @@ fn trova_mft(d: &dyn LeggiA, g: &Geo) -> io::Result<(Tratti, u64)> {
     let dim = u64a(dati.b, 0x30).ok_or_else(|| male("invalid MFT"))?;
     let mut t = tratti(g, runs(&dati))?;
     if let Some(al) = attributi(&r0).find(|a| a.tipo == 0x20) {
-        let lista: Vec<u8> = if al.non_residente() {
-            let n = u64a(al.b, 0x30).unwrap_or(0).min(1 << 20) as usize;
-            let lt = tratti(g, runs(&al))?;
-            let mut b = vec![0u8; n.next_multiple_of(g.cluster as usize)];
-            leggi_logico(d, &lt, 0, &mut b)?;
-            b.truncate(n);
-            b
-        } else {
-            al.valore().unwrap_or(&[]).to_vec()
-        };
-        let mut parti = vec![];
-        let mut o = 0;
-        while let (Some(tipo), Some(len)) = (u32a(&lista, o), u16a(&lista, o + 4)) {
-            if len < 0x1A {
-                break;
-            }
-            if let (0x80, Some(0), Some(vcn), Some(rif)) =
-                (tipo, lista.get(o + 6), u64a(&lista, o + 8), u64a(&lista, o + 0x10))
-            {
-                if vcn != 0 {
-                    parti.push((vcn, rif & 0xFFFF_FFFF_FFFF));
-                }
-            }
-            o += len as usize;
-        }
+        let mut parti: Vec<(u64, u64)> =
+            elenco_attributi(d, g, &al)?.0.into_iter().filter(|e| e.tipo == 0x80 && e.senza_nome && e.vcn != 0).map(|e| (e.vcn, e.rec)).collect();
         parti.sort_unstable();
         for (vcn, rec) in parti {
             let r = leggi_record(d, g, &t, rec)?;
@@ -276,8 +298,9 @@ fn trova_mft(d: &dyn LeggiA, g: &Geo) -> io::Result<(Tratti, u64)> {
             t.extend(tratti(g, runs(&a))?);
         }
     }
-    let copre: u64 = t.iter().map(|x| x.1).sum();
-    if copre < dim {
+    let copre = t.iter().fold(0u64, |s, x| s.saturating_add(x.1));
+    // più grande del volume = tratti ripetuti: sono dati rovinati
+    if copre < dim || dim > g.volume {
         return Err(male("the MFT is incomplete"));
     }
     Ok((t, dim))
@@ -299,12 +322,17 @@ fn analizza(r: &mut [u8], n: u32, cluster: u64, p: &mut Pezzo) {
         p.scartati += 1;
         return;
     }
+    estrai(r, n, cluster, p);
+}
+
+/// Nomi, date e dimensioni di un record in uso e già riparato.
+fn estrai(r: &[u8], n: u32, cluster: u64, p: &mut Pezzo) {
     let flag = u16a(r, 0x16).unwrap_or(0);
     // Riferimento al record principale: 0 solo se questo è un record principale.
     // Le estensioni della MFT stessa puntano al record 0, ma con sequenza diversa da 0.
     let rif = u64a(r, 0x20).unwrap_or(0);
     let e_base = rif == 0;
-    let rec = if e_base { n } else { (rif & 0xFFFF_FFFF_FFFF) as u32 };
+    let rec = if e_base { n } else { (rif & SOLO_RECORD) as u32 };
     let mut i = Info { in_uso: true, dir: flag & 2 != 0, seq: u16a(r, 0x10).unwrap_or(0), ..Default::default() };
     let mut ha_dim = false;
     for a in attributi(r) {
@@ -324,7 +352,7 @@ fn analizza(r: &mut [u8], n: u32, cluster: u64, p: &mut Pezzo) {
                 }
                 let Some(u) = v.get(0x42..0x42 + nl as usize * 2) else { continue };
                 let off = p.testo.len();
-                let it = u.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+                let it = u.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]]));
                 for c in char::decode_utf16(it) {
                     let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
                     p.testo.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
@@ -335,7 +363,7 @@ fn analizza(r: &mut [u8], n: u32, cluster: u64, p: &mut Pezzo) {
                 if a.non_residente() {
                     // Si contano i cluster assegnati davvero, non lo spazio dichiarato:
                     // $BadClus dichiara l'intero disco pur essendo vuoto.
-                    let cl: u64 = runs(&a).iter().filter(|r| r.0.is_some()).map(|r| r.1).sum();
+                    let cl = runs(&a).iter().filter(|r| r.0.is_some()).fold(0u64, |s, r| s.saturating_add(r.1));
                     i.alloc = i.alloc.saturating_add(cl.saturating_mul(cluster));
                     // le continuazioni di un file frammentato non ripetono la dimensione
                     if a.senza_nome() && u64a(a.b, 0x10) == Some(0) {
@@ -351,6 +379,100 @@ fn analizza(r: &mut [u8], n: u32, cluster: u64, p: &mut Pezzo) {
         }
     }
     p.info.push((rec, e_base, ha_dim, i));
+}
+
+/// Un file può stare su più record: il principale e le sue estensioni, in qualsiasi ordine.
+fn fondi(x: &mut Info, base: bool, ha_dim: bool, i: &Info) {
+    if base {
+        *x = Info { size: x.size, alloc: x.alloc, ..*i };
+    }
+    x.alloc = x.alloc.saturating_add(i.alloc);
+    if ha_dim {
+        x.size = i.size;
+    }
+}
+
+/// Un volume da cui si può rileggere un record alla volta, per seguirne i cambiamenti.
+pub trait Fonte: LeggiA {
+    /// Byte di un cluster e dell'intero volume.
+    fn misure(&self) -> (u64, u64);
+    /// Il record com'è adesso, già passato da `ripara`. None = libero o inesistente.
+    fn record(&self, n: u64) -> io::Result<Option<Vec<u8>>>;
+    /// Nomi e pesi di un file chiesti al sistema, quando dal volume non si leggono bene.
+    /// `rif` = record e sequenza.
+    fn dal_sistema(&self, _rif: u64) -> Option<DalSistema> {
+        None
+    }
+}
+/// (cartella che lo contiene, nome) per ogni hard link, dimensione, spazio occupato.
+pub type DalSistema = (Vec<(u64, String)>, u64, u64);
+/// Stato attuale di un file: (cartella che lo contiene, nome), uno per ogni hard link.
+pub struct Letto {
+    pub info: Info,
+    pub nomi: Vec<(u64, String)>,
+    /// false = non si è riusciti a sapere con certezza com'è il file.
+    pub certo: bool,
+    /// In che cosa l'elenco dei pezzi del file, letto dal disco, non combacia con i record.
+    pub dubbio: Option<String>,
+}
+
+/// Prepara un record avuto da Windows, che di solito lo dà già riparato: i contrassegni si
+/// tolgono solo se ci sono ancora tutti.
+pub fn ripara(r: &mut [u8]) {
+    let (Some(uo), Some(uc)) = (u16a(r, 4), u16a(r, 6)) else { return };
+    let usn = u16a(r, uo as usize);
+    if uc > 1 && usn.is_some() && (1..uc as usize).all(|i| u16a(r, i * 512 - 2) == usn) {
+        fixup(r);
+    }
+}
+
+/// Rilegge un solo file. None = il record è libero, o non è più quello principale di un file.
+pub fn leggi_uno(f: &dyn Fonte, n: u32) -> io::Result<Option<Letto>> {
+    let in_uso = |r: &[u8]| r.get(0..4) == Some(b"FILE") && u16a(r, 0x16).unwrap_or(0) & 1 != 0;
+    let Some(r) = f.record(n as u64)?.filter(|r| in_uso(r) && u64a(r, 0x20) == Some(0)) else { return Ok(None) };
+    let (cluster, volume) = f.misure();
+    let mut p = Pezzo::default();
+    estrai(&r, n, cluster, &mut p);
+    let mut dubbio = None;
+    if let Some(al) = attributi(&r).find(|a| a.tipo == 0x20) {
+        let g = Geo { cluster, volume, rec: r.len(), mft_lcn: 0 };
+        // I record li dà Windows, sempre aggiornati. L'elenco, se è grande, si legge dal disco, dove
+        // può restare a lungo quello vecchio: vale solo se corrisponde a ciò che c'è nei record.
+        let (elenco, intero) = elenco_attributi(f, &g, &al)?;
+        let mut detti: Vec<_> = elenco.iter().map(|e| (e.rec, e.tipo, e.vcn, e.id)).collect();
+        let mut visti = vec![];
+        let mut segna = |r: &[u8], x: u64| {
+            visti.extend(attributi(r).filter(|a| a.tipo != 0x20).map(|a| (x, a.tipo, if a.non_residente() { u64a(a.b, 0x10).unwrap_or(0) } else { 0 }, u16a(a.b, 0x0E).unwrap_or(0))));
+        };
+        segna(&r, n as u64);
+        let mut altri: Vec<u64> = elenco.iter().map(|e| e.rec).filter(|x| *x != n as u64).collect();
+        altri.sort_unstable();
+        altri.dedup();
+        for x in altri {
+            // l'estensione deve dichiararsi di questo file: potrebbe essere già stata riusata
+            if let Some(e) = f.record(x)?.filter(|e| in_uso(e) && u64a(e, 0x20).is_some_and(|b| b != 0 && b & SOLO_RECORD == n as u64)) {
+                estrai(&e, x as u32, cluster, &mut p);
+                segna(&e, x);
+            }
+        }
+        detti.sort_unstable();
+        visti.sort_unstable();
+        if !intero || detti != visti {
+            let solo = |a: &[(u64, u32, u64, u16)], b: &[(u64, u32, u64, u16)]| a.iter().filter(|x| !b.contains(x)).take(6).map(|x| format!("{x:x?}")).collect::<Vec<_>>().join(" ");
+            let dove = if al.non_residente() { "sul disco" } else { "nel record" };
+            dubbio = Some(format!("elenco {dove}, intero: {intero}, {} righe per {} attributi; solo nell'elenco: {}; solo nei record: {}", detti.len(), visti.len(), solo(&detti, &visti), solo(&visti, &detti)));
+        }
+    }
+    let mut info = Info::default();
+    for (_, base, ha_dim, i) in &p.info {
+        fondi(&mut info, *base, *ha_dim, i);
+    }
+    let mut nomi: Vec<_> = p.nomi.iter().map(|k| (k.parent, String::from_utf8_lossy(&p.testo[k.off as usize..k.off as usize + k.len as usize]).into_owned())).collect();
+    let mut certo = dubbio.is_none();
+    if !certo && let Some((n, size, alloc)) = f.dal_sistema(n as u64 | (info.seq as u64) << 48).filter(|s| !s.0.is_empty()) {
+        (nomi, info.size, info.alloc, certo) = (n, size, alloc, true);
+    }
+    Ok(Some(Letto { info, nomi, certo, dubbio }))
 }
 
 /// Legge tutta la MFT. `avanzamento` riceve (record letti, record totali).
@@ -411,18 +533,7 @@ pub fn leggi(d: &dyn LeggiA, avanzamento: &(dyn Fn(u64, u64) + Sync)) -> io::Res
                 m.scartati += p.scartati;
                 for (rec, base, ha_dim, i) in p.info {
                     let Some(x) = m.info.get_mut(rec as usize) else { continue };
-                    if base {
-                        x.in_uso = true;
-                        x.dir = i.dir;
-                        x.seq = i.seq;
-                        x.mtime = i.mtime;
-                        x.ctime = i.ctime;
-                        x.attrs = i.attrs;
-                    }
-                    x.alloc = x.alloc.saturating_add(i.alloc);
-                    if ha_dim {
-                        x.size = i.size;
-                    }
+                    fondi(x, base, ha_dim, &i);
                 }
                 if !p.nomi.is_empty() {
                     m.blocchi.push((p.testo, p.nomi));

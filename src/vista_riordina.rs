@@ -64,6 +64,10 @@ impl Riordina {
     pub fn occupata(&self) -> bool {
         matches!(self.fase, Fase::Eseguo(_))
     }
+    /// L'utente sta guardando le proposte.
+    pub fn in_anteprima(&self) -> bool {
+        matches!(self.fase, Fase::Anteprima)
+    }
     pub fn finestra_aperta(&self) -> bool {
         self.conferma
     }
@@ -408,10 +412,10 @@ impl Riordina {
             inverti.iter().for_each(|&k| self.sel[k] = !tutti);
             self.aggiorna_nuove(ix);
         }
-        if let Some(c) = chiudi {
-            if !self.chiusi.remove(&c) {
-                self.chiusi.insert(c);
-            }
+        if let Some(c) = chiudi
+            && !self.chiusi.remove(&c)
+        {
+            self.chiusi.insert(c);
         }
         if let Some(p) = proteggi {
             if !imp.protette.iter().any(|x| x.eq_ignore_ascii_case(&p)) {

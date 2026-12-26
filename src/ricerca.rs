@@ -169,40 +169,40 @@ fn dimensione(s: &str) -> Option<u64> {
 
 fn cond(t: &str, virgolette: bool) -> Option<Cond> {
     let t = t.to_lowercase();
-    if !virgolette || t.starts_with("ext:") {
-        if let Some((chi, val)) = t.split_once(':') {
-            match chi {
-                "ext" | "est" => {
-                    return Some(Cond::Est(
-                        val.split([';', ',']).map(|e| e.trim().trim_start_matches('.').as_bytes().to_vec()).filter(|e| !e.is_empty()).collect(),
-                    ));
-                }
-                "size" | "dim" => {
-                    let r = if let Some(v) = val.strip_prefix(">=") {
-                        (dimensione(v)?, u64::MAX)
-                    } else if let Some(v) = val.strip_prefix('>') {
-                        (dimensione(v)?.saturating_add(1), u64::MAX)
-                    } else if let Some(v) = val.strip_prefix("<=") {
-                        (0, dimensione(v)?)
-                    } else if let Some(v) = val.strip_prefix('<') {
-                        (0, dimensione(v)?.saturating_sub(1))
-                    } else if let Some((a, b)) = val.split_once("..") {
-                        (dimensione(a)?, dimensione(b)?)
-                    } else {
-                        (dimensione(val)?, dimensione(val)?)
-                    };
-                    return Some(Cond::Dim(r.0, r.1));
-                }
-                "dm" => {
-                    let vecchi = val.starts_with('>');
-                    let g: u64 = val.trim_start_matches(['>', '<']).trim_end_matches('g').parse().ok()?;
-                    let limite = adesso().saturating_sub(g.saturating_mul(864_000_000_000));
-                    return Some(if vecchi { Cond::Data(1, limite) } else { Cond::Data(limite, u64::MAX) });
-                }
-                "file" if val.is_empty() => return Some(Cond::Dir(false)),
-                "cartella" | "folder" if val.is_empty() => return Some(Cond::Dir(true)),
-                _ => {}
+    if (!virgolette || t.starts_with("ext:"))
+        && let Some((chi, val)) = t.split_once(':')
+    {
+        match chi {
+            "ext" | "est" => {
+                return Some(Cond::Est(
+                    val.split([';', ',']).map(|e| e.trim().trim_start_matches('.').as_bytes().to_vec()).filter(|e| !e.is_empty()).collect(),
+                ));
             }
+            "size" | "dim" => {
+                let r = if let Some(v) = val.strip_prefix(">=") {
+                    (dimensione(v)?, u64::MAX)
+                } else if let Some(v) = val.strip_prefix('>') {
+                    (dimensione(v)?.saturating_add(1), u64::MAX)
+                } else if let Some(v) = val.strip_prefix("<=") {
+                    (0, dimensione(v)?)
+                } else if let Some(v) = val.strip_prefix('<') {
+                    (0, dimensione(v)?.saturating_sub(1))
+                } else if let Some((a, b)) = val.split_once("..") {
+                    (dimensione(a)?, dimensione(b)?)
+                } else {
+                    (dimensione(val)?, dimensione(val)?)
+                };
+                return Some(Cond::Dim(r.0, r.1));
+            }
+            "dm" => {
+                let vecchi = val.starts_with('>');
+                let g: u64 = val.trim_start_matches(['>', '<']).trim_end_matches('g').parse().ok()?;
+                let limite = adesso().saturating_sub(g.saturating_mul(864_000_000_000));
+                return Some(if vecchi { Cond::Data(1, limite) } else { Cond::Data(limite, u64::MAX) });
+            }
+            "file" if val.is_empty() => return Some(Cond::Dir(false)),
+            "cartella" | "folder" if val.is_empty() => return Some(Cond::Dir(true)),
+            _ => {}
         }
     }
     let t = t.replace('/', "\\");

@@ -124,10 +124,10 @@ impl<'a> Raccolta<'a> {
     }
     pub fn assegna(&mut self, voce: u32, el: u32, parte: Parte) {
         let nuovo = self.elementi[el as usize].gruppo.priorita();
-        if let Some(v) = self.asseg.get(&voce) {
-            if self.gruppo_di(*v).is_some_and(|g| g.priorita() >= nuovo) {
-                return; // la prima assegnazione, più affidabile, resta
-            }
+        if let Some(v) = self.asseg.get(&voce)
+            && self.gruppo_di(*v).is_some_and(|g| g.priorita() >= nuovo)
+        {
+            return; // la prima assegnazione, più affidabile, resta
         }
         self.asseg.insert(voce, Asseg { el: el + 1, parte: parte as u8 });
         let peso = |c: Option<u32>| c.map_or(0, |c| self.ix.voci[c as usize].alloc);
@@ -581,10 +581,10 @@ fn distribuisci(ix: &Indice, l: &Luoghi, mut r: Raccolta) -> Vec<Elemento> {
         let v = &ix.voci[i as usize];
         let mut a = if v.padre == NESSUNO { Asseg::default() } else { st[v.padre as usize] };
         let pr = r.gruppo_di(a).map_or(0, |g| g.priorita());
-        if let Some(&mia) = r.asseg.get(&i) {
-            if r.gruppo_di(mia).map_or(0, |g| g.priorita()) >= pr {
-                a = mia;
-            }
+        if let Some(&mia) = r.asseg.get(&i)
+            && r.gruppo_di(mia).map_or(0, |g| g.priorita()) >= pr
+        {
+            a = mia;
         }
         if v.dir() {
             if a.el == 0 && !generica_veloce(ix, i) && e_progetto(ix, i) && !generica(ix, l, i) {

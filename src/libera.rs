@@ -412,7 +412,7 @@ pub fn cerca(ix: &Indice, f: &Fonti, protette: &[String], disco: &str, av: &Avan
         estratti(ix, u, l, protette, ora, &mut |p| aggiungi(&mut out, p));
     }
     // niente doppi conteggi: una proposta dentro un'altra si scarta
-    out.sort_by(|a, b| a.percorso.to_lowercase().cmp(&b.percorso.to_lowercase()));
+    out.sort_by_key(|p| p.percorso.to_lowercase());
     let mut r: Vec<Proposta> = vec![];
     for p in out {
         let q = p.percorso.to_lowercase();
@@ -420,7 +420,7 @@ pub fn cerca(ix: &Indice, f: &Fonti, protette: &[String], disco: &str, av: &Avan
             r.push(p);
         }
     }
-    r.sort_by(|a, b| b.peso.cmp(&a.peso));
+    r.sort_by_key(|p| std::cmp::Reverse(p.peso));
     r
 }
 

@@ -93,7 +93,7 @@ pub fn esegui(s: &mut String) -> Result<(), String> {
 
     let sposta = |x: &[Proposta]| -> Result<Operazione, String> {
         let op = cestino::sposta(x, l, &imp.protette, false, &Avanza::default()).map_err(|e| e.to_string())?;
-        for (v, m) in op.saltate() {
+        if let Some((v, m)) = op.saltate().next() {
             return Err(format!("{} saltato: {m}", v.percorso));
         }
         if op.quante(Stato::NelCestino) != x.len() || op.voci.iter().any(|v| v.nel_cestino.is_none()) {

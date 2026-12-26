@@ -10,11 +10,14 @@ use std::time::{Duration, Instant};
 use diskwren::gruppi::{self, Elemento, Gruppo};
 use diskwren::indice::*;
 use diskwren::ricerca::{self, Colonna, Ordine, Query};
-use diskwren::sistema::{self, Impostazioni, Unita};
+use diskwren::sistema::{self, Impostazioni, Unita, VolumeVivo};
+use diskwren::vivo::{self, Motore, Notizia, Vivo, Volume};
 
 enum Msg {
     Avanza(String, u64, u64),
-    Pronto(Arc<Indice>, Vec<String>, Duration),
+    Pronto(Arc<Indice>, Vec<String>, Duration, Option<Box<Motore>>),
+    /// Dal filo che segue i dischi, col suo numero: quelli vecchi non contano più.
+    Vivo(u64, Notizia),
     Trovati(u64, Vec<u32>, Duration),
     Gruppi(u64, Vec<Elemento>),
     Errore(String),
@@ -98,6 +101,25 @@ pub struct App {
     libera: Libera,
     riordina: Riordina,
     errore: Option<(String, Instant)>,
+    vivo: Option<Vivo>,
+    turno_vivo: u64,
+    /// Tutti i dischi dell'indice si aggiornano da soli.
+    tutto_vivo: bool,
+    /// Indice aggiornato: prima ci si rifà la ricerca, poi si cambiano insieme indice ed elenco.
+    prossimo: Option<Arc<Indice>>,
+    in_ricerca: Option<Arc<Indice>>,
+    pronto: Option<(Arc<Indice>, Vec<u32>, Duration)>,
+    /// Quando si è dovuto rileggere tutto perché il journal non bastava più.
+    perso: Option<Instant>,
+    da_rileggere: bool,
+    /// I pesi dei gruppi sono di un indice precedente.
+    gruppi_vecchi: bool,
+    gruppi_in_corso: bool,
+    gruppi_pronti: Option<Vec<Elemento>>,
+    t_gruppi: Instant,
+    /// Gruppo ed elemento scelti, per ritrovarli dopo un aggiornamento.
+    voce_g: Option<(Gruppo, String)>,
+    ritrova_g: bool,
     /// Tentativi rimasti per portare la finestra in primo piano.
     davanti: u8,
 }
@@ -212,7 +234,7 @@ impl App {
             rx, tx, tx_ric, ultima, turno: 0, turno_gruppi: 0, imp, unita, admin: sistema::amministratore(), avvio_admin: sistema::avvio_admin_configurato(), copia_ok: sistema::copia_admin_aggiornata(), vista: Vista::Dischi, lavoro: None,
             ix: None, note: vec![], t_indice: Duration::ZERO, testo: String::new(), filtro: 0, ord,
             risultati: vec![], t_ricerca: Duration::ZERO, attesa: false, scelta: None, scroll: 0.0, quote: [0.36, 0.40], fuoco: false,
-            gruppi: None, aperti: HashSet::from([Gruppo::Tuoi, Gruppo::Giochi]), scroll_g: 0.0, scelta_g: None, nuovo_gruppo: None, libera: Libera::nuova(), riordina: Riordina::nuova(), errore: None, davanti: if davanti { 10 } else { 0 },
+            gruppi: None, aperti: HashSet::from([Gruppo::Tuoi, Gruppo::Giochi]), scroll_g: 0.0, scelta_g: None, nuovo_gruppo: None, libera: Libera::nuova(), riordina: Riordina::nuova(), errore: None, vivo: None, turno_vivo: 0, tutto_vivo: false, prossimo: None, in_ricerca: None, pronto: None, perso: None, da_rileggere: false, gruppi_vecchi: false, gruppi_in_corso: false, gruppi_pronti: None, t_gruppi: Instant::now(), voce_g: None, ritrova_g: false, davanti: if davanti { 10 } else { 0 },
         };
         if avvia {
             a.avvia(&cc.egui_ctx);
@@ -257,6 +279,7 @@ impl App {
         }
         self.imp.dischi = scelti.iter().map(|u| u.nome.clone()).collect();
         self.salva();
+        self.lascia_vivo();
         self.lavoro = Some((scelti[0].nome.clone(), 0, 0, Instant::now()));
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -264,6 +287,7 @@ impl App {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut ix = Indice::default();
                 let mut note = vec![];
+                let mut volumi: Vec<(u8, Box<dyn Volume>)> = vec![];
                 // l'aggiornamento della barra arriva da più thread: basta ogni 60 ms
                 let ultimo = Mutex::new(Instant::now());
                 for u in &scelti {
@@ -277,19 +301,27 @@ impl App {
                         }
                     };
                     let prima = ix.dischi.len();
+                    // prima di leggere: ciò che cambia durante la lettura è già nel journal
+                    let volume = VolumeVivo::apri(u);
                     note.extend(sistema::aggiungi_disco(&mut ix, u, &av));
                     if let Some(d) = ix.dischi.get_mut(prima) {
                         d.totale = u.totale;
                         d.usato = u.totale - u.libero.min(u.totale);
+                        if let Some(v) = volume.filter(|_| d.metodo == Metodo::Mft) {
+                            volumi.push((prima as u8, Box::new(v)));
+                        }
                     }
                 }
                 let _ = tx.send(Msg::Avanza("Sorting".into(), 0, 0));
                 ctx.request_repaint();
                 ix.completa();
-                (ix, note)
+                let origine = std::mem::take(&mut ix.origine);
+                let ix = Arc::new(ix);
+                let motore = (!volumi.is_empty()).then(|| Box::new(Motore::nuovo(ix.clone(), origine, volumi)));
+                (ix, note, motore)
             }));
             let _ = tx.send(match r {
-                Ok((ix, note)) => Msg::Pronto(Arc::new(ix), note, t.elapsed()),
+                Ok((ix, note, motore)) => Msg::Pronto(ix, note, t.elapsed(), motore),
                 Err(_) => Msg::Errore("Reading the drives stopped because of an internal error.".into()),
             });
             ctx.request_repaint();
@@ -298,18 +330,91 @@ impl App {
 
     fn cerca(&mut self) {
         let Some(ix) = self.ix.clone() else { return };
+        // l'aggiornamento in arrivo aveva la ricerca di prima: si rifà subito dopo questa
+        if let Some(ix) = self.in_ricerca.take().or_else(|| self.pronto.take().map(|p| p.0)) {
+            self.prossimo = Some(ix);
+        }
+        self.attesa = true;
+        self.chiedi(ix);
+    }
+    fn chiedi(&mut self, ix: Arc<Indice>) {
         self.turno += 1;
         self.ultima.store(self.turno, Ordering::Relaxed);
-        self.attesa = true;
         let testo = format!("{}{}", FILTRI[self.filtro].1, self.testo);
         let _ = self.tx_ric.send(Richiesta { turno: self.turno, testo, ord: self.ord, ix });
     }
 
+    /// Smette di seguire i dischi: quello che è in arrivo non vale più.
+    fn lascia_vivo(&mut self) {
+        self.vivo = None;
+        self.turno_vivo += 1;
+        self.tutto_vivo = false;
+        (self.prossimo, self.in_ricerca, self.pronto) = (None, None, None);
+        self.da_rileggere = false;
+    }
+
+    /// Gli elenchi si possono cambiare senza che un clic finisca sulla riga sbagliata?
+    fn tranquillo(&self, ctx: &Context) -> bool {
+        self.nuovo_gruppo.is_none() && !Popup::is_any_open(ctx) && ctx.input(|i| i.viewport().minimized != Some(true) && !i.pointer.any_down() && i.pointer.time_since_last_click() > 0.6)
+    }
+
+    /// Mostra gli aggiornamenti arrivati dal disco senza spostare ciò che l'utente guarda.
+    fn rinfresca(&mut self, ctx: &Context) {
+        if self.lavoro.is_some() {
+            return;
+        }
+        if self.da_rileggere && !self.libera.occupata() && !self.libera.finestra_aperta() && !self.riordina.occupata() && !self.riordina.in_anteprima() {
+            self.avvia(ctx);
+            return;
+        }
+        let tranquillo = self.tranquillo(ctx);
+        if let Some((ix, v, d)) = self.pronto.take_if(|_| tranquillo) {
+            (self.scroll, self.scelta) = tabella::riaggancia(&self.risultati, &v, self.scroll, self.scelta);
+            (self.ix, self.risultati, self.t_ricerca) = (Some(ix), v, d);
+            self.gruppi_vecchi = true;
+            if let Some(v) = &self.vivo {
+                v.ricevuto();
+            }
+        }
+        if !self.attesa && let Some(ix) = self.prossimo.take() {
+            self.in_ricerca = Some(ix.clone());
+            self.chiedi(ix);
+        }
+        if let Some(g) = self.gruppi_pronti.take_if(|_| tranquillo || self.gruppi.is_none()) {
+            self.gruppi = Some(g);
+            self.ritrova_g = true;
+        }
+        // i pesi si rifanno solo se si guardano, e non più di una volta ogni 10 secondi
+        if self.vista == Vista::Gruppi && self.gruppi_vecchi && !self.gruppi_in_corso {
+            let eta = self.t_gruppi.elapsed();
+            if eta.as_secs() >= 10 {
+                if eta.as_secs() >= 300 {
+                    self.gruppi = None; // troppo vecchi anche per mostrarli nel frattempo
+                }
+                self.ripesa(ctx);
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(10) - eta);
+            }
+        }
+        if self.pronto.is_some() || self.gruppi_pronti.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+    }
+
     fn pesa(&mut self, ctx: &Context) {
-        let Some(ix) = self.ix.clone() else { return };
-        self.turno_gruppi += 1;
         self.gruppi = None;
         self.scelta_g = None;
+        self.voce_g = None;
+        self.ripesa(ctx);
+    }
+    /// Come `pesa`, ma intanto restano visibili i pesi di prima.
+    fn ripesa(&mut self, ctx: &Context) {
+        let Some(ix) = self.ix.clone() else { return };
+        self.turno_gruppi += 1;
+        self.gruppi_pronti = None;
+        self.gruppi_vecchi = false;
+        self.gruppi_in_corso = true;
+        self.t_gruppi = Instant::now();
         let (t, tx, imp, ctx) = (self.turno_gruppi, self.tx.clone(), self.imp.clone(), ctx.clone());
         std::thread::spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gruppi::calcola(&ix, &sistema::fonti(&imp))));
@@ -326,11 +431,19 @@ impl App {
                         (l.0, l.1, l.2) = (n, a, b);
                     }
                 }
-                Msg::Pronto(ix, note, t) => {
+                Msg::Pronto(ix, note, t, motore) => {
                     self.lavoro = None;
                     self.ix = Some(ix);
                     self.note = note;
                     self.t_indice = t;
+                    if let Some(m) = motore {
+                        self.tutto_vivo = m.dischi() == self.ix.as_ref().map_or(0, |ix| ix.dischi.len());
+                        let (n, tx, ctx) = (self.turno_vivo, self.tx.clone(), ctx.clone());
+                        self.vivo = Some(vivo::segui(*m, vivo::PAUSA, move |x| {
+                            let _ = tx.send(Msg::Vivo(n, x));
+                            ctx.request_repaint();
+                        }));
+                    }
                     self.risultati.clear();
                     self.scelta = None;
                     if let Some(ix) = &self.ix {
@@ -343,6 +456,26 @@ impl App {
                     self.cerca();
                     self.pesa(ctx);
                 }
+                Msg::Vivo(n, x) if n == self.turno_vivo => match x {
+                    Notizia::Nuovo(ix) => self.prossimo = Some(ix),
+                    Notizia::Perso(e) => {
+                        self.lascia_vivo();
+                        // una volta può capitare; se si ripete subito, rileggere non serve
+                        if self.perso.is_none_or(|t| t.elapsed().as_secs() > 60) {
+                            self.da_rileggere = true;
+                        } else {
+                            self.note.push(format!("Automatic refresh is off, press F5 to refresh: {e}"));
+                        }
+                        self.perso = Some(Instant::now());
+                    }
+                    Notizia::Fermo => {
+                        self.lascia_vivo();
+                        self.note.push("Automatic refresh stopped because of an internal error: press F5 to refresh.".into());
+                    }
+                },
+                Msg::Trovati(t, v, d) if t == self.turno && self.in_ricerca.is_some() => {
+                    self.pronto = self.in_ricerca.take().map(|ix| (ix, v, d));
+                }
                 Msg::Trovati(t, v, d) if t == self.turno => {
                     self.risultati = v;
                     self.t_ricerca = d;
@@ -350,9 +483,13 @@ impl App {
                     self.scroll = 0.0;
                     self.scelta = None;
                 }
-                Msg::Gruppi(t, g) if t == self.turno_gruppi => self.gruppi = Some(g),
+                Msg::Gruppi(t, g) if t == self.turno_gruppi => {
+                    self.gruppi_in_corso = false;
+                    self.gruppi_pronti = Some(g);
+                }
                 Msg::Errore(e) => {
                     self.lavoro = None;
+                    self.gruppi_in_corso = false;
                     self.avvisa(e);
                 }
                 _ => {}
@@ -752,6 +889,9 @@ impl App {
                 righe.extend(el.into_iter().map(R::E));
             }
         }
+        if std::mem::take(&mut self.ritrova_g) {
+            self.scelta_g = self.voce_g.as_ref().and_then(|(gr, n)| righe.iter().position(|r| matches!(r, R::E(k) if g[*k].gruppo == *gr && g[*k].nome == *n)));
+        }
         let massimo = righe.iter().map(|r| if let R::G(_, p, _) = r { *p } else { 0 }).max().unwrap_or(1).max(1);
         let (tr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
         let colonne = |r: Rect, largo: f32| {
@@ -816,6 +956,7 @@ impl App {
         let mut togli = None;
         if (e.risposta.clicked() || e.risposta.secondary_clicked()) && e.sotto.is_some() {
             self.scelta_g = e.sotto;
+            self.voce_g = e.sotto.and_then(|k| if let R::E(k) = &righe[k] { Some((g[*k].gruppo, g[*k].nome.clone())) } else { None });
         }
         if let (true, Some(R::G(gr, ..))) = (e.risposta.clicked(), e.sotto.map(|k| &righe[k])) {
             if !self.aperti.remove(gr) {
@@ -823,10 +964,10 @@ impl App {
             }
             self.scelta_g = None;
         }
-        if let (true, Some(R::E(k))) = (e.risposta.double_clicked(), e.sotto.map(|k| &righe[k])) {
-            if let Some(c) = g[*k].cartella {
-                self.doppio_clic(c);
-            }
+        if let (true, Some(R::E(k))) = (e.risposta.double_clicked(), e.sotto.map(|k| &righe[k]))
+            && let Some(c) = g[*k].cartella
+        {
+            self.doppio_clic(c);
         }
         let sel = self.scelta_g.and_then(|k| righe.get(k)).and_then(|r| if let R::E(k) = r { Some(&g[*k]) } else { None });
         if let Some(x) = sel {
@@ -933,10 +1074,16 @@ impl App {
                 ui.label(format!("{} results in {}", migliaia(self.risultati.len() as u64), durata(self.t_ricerca)));
                 ui.separator();
             }
-            ui.label(format!("{} files and folders read in {}", migliaia(ix.voci.len() as u64), durata(self.t_indice)));
+            ui.label(format!("{} files and folders read in {}", migliaia(ix.ordine.len() as u64), durata(self.t_indice)));
             ui.separator();
             let rapidi = ix.dischi.iter().filter(|d| d.metodo == Metodo::Mft).count();
             ui.label(if rapidi == ix.dischi.len() { "fast reading" } else if rapidi > 0 { "fast reading on some drives only" } else { "normal reading" });
+            ui.separator();
+            if self.tutto_vivo {
+                ui.label("updates by itself").on_hover_text("New, moved and deleted files appear within a few seconds");
+            } else {
+                ui.label("press F5 to refresh").on_hover_text("The list updates by itself only on NTFS drives, when DiskWren runs as administrator");
+            }
             let neg: u64 = ix.dischi.iter().map(|d| d.negate + d.scartati).sum();
             if neg > 0 {
                 ui.separator();
@@ -961,8 +1108,12 @@ impl eframe::App for App {
             // l'elenco dei file è cambiato: si rilegge da solo
             self.libera.rileggi = false;
             self.riordina.rileggi = false;
-            self.avvia(&ctx);
+            match &self.vivo {
+                Some(v) if self.tutto_vivo => v.subito(),
+                _ => self.avvia(&ctx),
+            }
         }
+        self.rinfresca(&ctx);
         if self.ix.is_some() && self.nuovo_gruppo.is_none() && !self.libera.occupata() && !self.libera.finestra_aperta() && !self.riordina.occupata() && !self.riordina.finestra_aperta() {
             if ctx.input(|i| i.key_pressed(Key::F5)) {
                 self.avvia(&ctx);
@@ -981,17 +1132,17 @@ impl eframe::App for App {
             Vista::Cerca => self.vista_cerca(ui),
             Vista::Gruppi => self.vista_gruppi(ui),
             Vista::Libera => {
-                if let Some(ix) = self.ix.clone() {
-                    if self.libera.mostra(ui, &ix, &mut self.imp) {
-                        self.salva();
-                    }
+                if let Some(ix) = self.ix.clone()
+                    && self.libera.mostra(ui, &ix, &mut self.imp)
+                {
+                    self.salva();
                 }
             }
             Vista::Riordina => {
-                if let Some(ix) = self.ix.clone() {
-                    if self.riordina.mostra(ui, &ix, &mut self.imp) {
-                        self.salva();
-                    }
+                if let Some(ix) = self.ix.clone()
+                    && self.riordina.mostra(ui, &ix, &mut self.imp)
+                {
+                    self.salva();
                 }
             }
         });

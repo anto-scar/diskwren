@@ -256,7 +256,7 @@ fn leggi_info(f: &Path) -> Option<Info> {
         }
         _ => return None,
     };
-    let w: Vec<u16> = t.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect();
+    let w: Vec<u16> = t.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect();
     Some(Info { originale: String::from_utf16(&w).ok()?, quando: u(16)?, r: f.with_file_name(format!("$R{coda}")) })
 }
 /// Voci del Cestino di un disco, dalla data indicata: percorso originale -> $R.
@@ -606,15 +606,15 @@ pub fn riordina(sp: &[Spostamento], l: &Luoghi, protette: &[String], av: &Avanza
             Ok(()) => Stato::Spostato,
             Err(m) => Stato::Saltato(m),
         };
-        if mosso {
-            if let Err(e) = op.salva() {
-                // senza registro non si potrebbe annullare: si torna indietro e ci si ferma
-                let m = format!("could not write the log ({e})");
-                if sistema::sposta_file(&s.destinazione, &s.percorso).is_ok() {
-                    op.voci[k].stato = Stato::Saltato(m.clone());
-                }
-                fermo = Some(m);
+        if mosso
+            && let Err(e) = op.salva()
+        {
+            // senza registro non si potrebbe annullare: si torna indietro e ci si ferma
+            let m = format!("could not write the log ({e})");
+            if sistema::sposta_file(&s.destinazione, &s.percorso).is_ok() {
+                op.voci[k].stato = Stato::Saltato(m.clone());
             }
+            fermo = Some(m);
         }
         av.fatti.fetch_add(1, Ordering::Relaxed);
     }

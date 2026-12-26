@@ -67,6 +67,17 @@ pub fn mostra(ui: &mut Ui, id: &str, n: usize, scroll: &mut f64, scelta: Option<
     Esito { risposta, sotto }
 }
 
+/// L'elenco è stato aggiornato: dove scorrere e quale riga scegliere perché sotto gli occhi
+/// resti la stessa cosa. Se l'elemento scelto non c'è più, non se ne sceglie un altro.
+pub fn riaggancia(prima: &[u32], dopo: &[u32], scroll: f64, scelta: Option<usize>) -> (f64, Option<usize>) {
+    let dove = |x: u32| dopo.iter().position(|y| *y == x);
+    let scelta = scelta.and_then(|s| prima.get(s)).and_then(|x| dove(*x));
+    // in cima si resta in cima; altrimenti ci si tiene alla prima riga visibile che esiste ancora
+    let alto = scroll as usize;
+    let s = if alto == 0 { None } else { prima.iter().enumerate().skip(alto).take(40).find_map(|(k, x)| Some(dove(*x)? as f64 + scroll - k as f64)) };
+    (s.unwrap_or(scroll).max(0.0), scelta)
+}
+
 /// Testo su una riga sola, tagliato con "…" se non ci sta.
 pub fn testo(ui: &Ui, r: Rect, s: &str, col: Color32, a_destra: bool, font: FontId) {
     let mut job = text::LayoutJob::simple_singleline(s.to_owned(), font, col);
@@ -126,5 +137,24 @@ pub fn spunta(ui: &Ui, r: Rect, x: f32, n: usize, tot: usize) {
         p.line_segment([q.min + vec2(6.0, 10.5), q.min + vec2(11.0, 4.0)], s);
     } else {
         p.hline(q.min.x + 3.0..=q.max.x - 3.0, q.center().y, s);
+    }
+}
+
+#[cfg(test)]
+mod prove {
+    use super::riaggancia;
+    #[test]
+    fn elenco_aggiornato_sotto_gli_occhi() {
+        let a: Vec<u32> = (100..200).collect();
+        // due righe nuove prima di quelle visibili: si scorre di due
+        let b: Vec<u32> = [1, 2].into_iter().chain(100..200).collect();
+        assert_eq!(riaggancia(&a, &b, 10.5, Some(12)), (12.5, Some(14)));
+        // in cima si vedono le novità
+        assert_eq!(riaggancia(&a, &b, 0.4, Some(0)), (0.4, Some(2)));
+        // sparita la prima visibile e quella scelta: vale la riga dopo, e nessuna scelta
+        let c: Vec<u32> = (100..200).filter(|x| ![110, 112].contains(x)).collect();
+        assert_eq!(riaggancia(&a, &c, 10.0, Some(12)), (9.0, None));
+        assert_eq!(riaggancia(&a, &[], 10.0, Some(5)), (10.0, None));
+        assert_eq!(riaggancia(&[], &a, 0.0, Some(5)), (0.0, None));
     }
 }
